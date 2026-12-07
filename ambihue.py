@@ -42,6 +42,7 @@ smooth 25+ fps streaming.
 import argparse
 import base64
 import colorsys
+import concurrent.futures
 import fcntl
 import hashlib
 import hmac
@@ -413,6 +414,7 @@ def side_average(layer, side):
 def cmd_peek(args):
     cfg = load_config()
     require(cfg, "tv_ip", "tv_user")
+    find_tv(cfg)
     ambilight = Ambilight(cfg, args.source)
     try:
         while True:
@@ -441,6 +443,58 @@ def hue_request(cfg, method, path, body=None):
     req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=5) as r:
         return json.loads(r.read())
+
+
+def is_our_bridge(cfg, ip):
+    """Only the bridge this script is paired with answers our key with its
+    full config."""
+    try:
+        with urllib.request.urlopen(f"http://{ip}/api/{cfg['hue_user']}/config", timeout=2) as r:
+            return "whitelist" in json.loads(r.read())
+    except (OSError, ValueError):
+        return False
+
+
+def is_our_tv(cfg, ip):
+    """Only the TV this script is paired with accepts our login."""
+    tv = TV(f"https://{ip}:1926/6", cfg["tv_user"], cfg["tv_pass"], timeout=2)
+    try:
+        tv.request("GET", "ambilight/topology")
+        return True
+    except (OSError, http.client.HTTPException, TVAuthError, ValueError):
+        return False
+    finally:
+        tv.close()
+
+
+def relocate(cfg, key, name, is_ours):
+    """Routers hand out a new address now and then. If the device is not at
+    its saved address, every address on the same /24 is tried at once and the
+    one that turns out to be ours is saved. Returns False if none is."""
+    if is_ours(cfg, cfg[key]):
+        return True
+    print(f"{name} is not answering at {cfg[key]}, looking for it on the network...", file=sys.stderr)
+    prefix = cfg[key].rsplit(".", 1)[0]
+    candidates = [f"{prefix}.{n}" for n in range(1, 255)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+        answers = pool.map(lambda ip: is_ours(cfg, ip), candidates)
+        hits = [ip for ip, ours in zip(candidates, answers) if ours]
+    if len(hits) == 0:
+        return False
+    cfg[key] = hits[0]
+    save_config(cfg)
+    print(f"{name} is now at {hits[0]}, saved.", file=sys.stderr)
+    return True
+
+
+def find_bridge(cfg):
+    if not relocate(cfg, "hue_ip", "The Hue bridge", is_our_bridge):
+        die("Could not find the Hue bridge. Is it powered and on this network?")
+
+
+def find_tv(cfg):
+    if not relocate(cfg, "tv_ip", "The TV", is_our_tv):
+        print("The TV was not found. It may be in standby, waiting for it.", file=sys.stderr)
 
 
 def discover_bridge():
@@ -480,6 +534,7 @@ def cmd_pair_hue(args):
 def cmd_lights(args):
     cfg = load_config()
     require(cfg, "hue_ip", "hue_user")
+    find_bridge(cfg)
     lights = hue_request(cfg, "GET", f"/{cfg['hue_user']}/lights")
     for lid, light in sorted(lights.items(), key=lambda kv: int(kv[0])):
         state = light["state"]
@@ -624,6 +679,8 @@ def cmd_run(args):
         die("Another ambihue run is already driving the lights. Stop that one first.")
     if not 0 <= args.min_brightness <= args.brightness <= 1:
         die("Need 0 <= --min-brightness <= --brightness <= 1")
+    find_bridge(cfg)
+    find_tv(cfg)
     lights = hue_request(cfg, "GET", f"/{cfg['hue_user']}/lights")
     mapping = []
     for item in args.mapping:
