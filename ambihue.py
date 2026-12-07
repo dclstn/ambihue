@@ -7,37 +7,12 @@ every input, Apple TV included) and pushes them to Hue lights via the bridge.
 
 Standard library only. Usage:
 
-  python3 ambihue.py probe <tv-ip>          # does the TV expose the API?
-  python3 ambihue.py pair-tv <tv-ip>        # one-time: enter the PIN shown on TV
-  python3 ambihue.py peek                   # print live Ambilight colours
-  python3 ambihue.py pair-hue [bridge-ip]   # one-time: press the bridge button when asked
-  python3 ambihue.py lights                 # list Hue lights and their ids
-  python3 ambihue.py run 3:left 5:right 7:top
-  python3 ambihue.py run 3:left 5:right --min-brightness 0.2 --brightness 0.5
+  python3 ambihue.py setup     # find and pair the TV and bridge, choose lights
+  python3 ambihue.py run       # sync; Ctrl+C stops and restores the lights
+  python3 ambihue.py run --brightness 0.5 --save   # change and keep an option
 
-Sides: left, right, top, bottom, all. Ctrl+C stops and restores the lights.
-
-run boosts saturation (--saturation), because the TV reports the muted
-average of the picture's edge, not the vivid colour its own LEDs show. It is
-also tuned to be calm. The TV is polled --fps times a second, and what the
-lights do depends on how big the change is:
-
-  - a big change (--cut, a scene cut) goes to the lights at once, short fade
-  - anything smaller drifts: averaged over --smooth seconds and sent at most
-    every --drift seconds with a fade that long
-  - changes below --deadzone are not sent at all
-
-Lights that share a side are driven as one Hue group so they change at the
-same instant (--no-group turns that off).
-
-While the TV's Ambilight is switched off, or the TV is in standby, the lights
-go back to how they were, and syncing resumes when Ambilight is back
-(--no-follow syncs regardless).
-
-PoC note: this uses the normal Hue REST API, which is limited to roughly 10
-light commands or 1 group command per second in total, so more lights =
-lower refresh rate. The Pi version should use the Hue Entertainment API for
-smooth 25+ fps streaming.
+Also: peek (live TV colours), lights (list Hue lights), pair-tv, pair-hue.
+README.md has the setup steps and the main options.
 """
 import argparse
 import base64
@@ -50,14 +25,12 @@ import http.client
 import json
 import math
 import os
-import random
 import signal
+import socket
 import ssl
-import string
 import sys
 import threading
 import time
-import urllib.parse
 import urllib.request
 
 CONFIG_PATH = os.path.expanduser("~/.ambihue.json")
@@ -66,21 +39,21 @@ PHILIPS_SECRET = base64.b64decode(
     "ZmVay1EQVFOaZhwQ4Kv81ypLAZNczV9sG4KkseXWn1NEk6cXmPKO/MCa9sryslvLCFMnNe4Z4CPXzToowvhHvA=="
 )
 SIDES = ("left", "right", "top", "bottom")
-# Bridge budget from the Hue docs: about 10 light commands or 1 group command
-# per second. Past that the bridge queues commands and the lights lag behind.
+# Seconds of bridge time per command (Hue docs: ~10 light or 1 group command/s); past it the lights lag.
 HUE_LIGHT_COST = 0.1
 HUE_GROUP_COST = 1.0
-# Below this level (0-255) a frame's colour fades towards white. A near-black
-# frame's tint is mostly noise, and at a raised minimum brightness the lamp
-# would otherwise show it fully saturated.
+# Below this level (0-255) colour fades towards white: a near-black frame's tint is noise.
 DARK_FADE = 24
 # Fade for a scene cut, in 100ms steps: quick, but not a flash.
 CUT_FADE = 3
-# Seconds of averaging behind "what is on screen right now", which cuts are
-# detected on. One bright frame does not move it far enough to count.
+# Seconds of averaging that cuts are detected on, so one bright frame is not a cut.
 CUT_SMOOTH = 0.2
 # Seconds without an answer before the TV counts as switched off.
 TV_GONE_AFTER = 5
+# Seconds between network searches for a TV or bridge that stopped answering.
+SEARCH_EVERY = 30
+# run options that --save keeps in the config.
+RUN_OPTIONS = ("fps", "brightness", "min_brightness", "saturation", "smooth", "cut", "drift", "deadzone", "group", "source")
 
 # The TV uses a self-signed certificate.
 SSL_CTX = ssl.create_default_context()
@@ -97,8 +70,9 @@ def load_config():
 
 def save_config(cfg):
     with open(CONFIG_PATH, "w") as f:
+        # Before writing, so the secrets are never readable by others.
+        os.fchmod(f.fileno(), 0o600)
         json.dump(cfg, f, indent=2)
-    os.chmod(CONFIG_PATH, 0o600)
 
 
 def die(msg):
@@ -109,7 +83,59 @@ def die(msg):
 def require(cfg, *keys):
     missing = [k for k in keys if cfg.get(k) is None]
     if len(missing) > 0:
-        die(f"Missing {', '.join(missing)} in {CONFIG_PATH}. Run the pairing steps first.")
+        die(f"Missing {', '.join(missing)} in {CONFIG_PATH}. Run: python3 ambihue.py setup")
+
+
+def ask(prompt, check):
+    """Asks until check(answer) gives something other than None, and returns that."""
+    while True:
+        result = check(input(prompt).strip())
+        if result is not None:
+            return result
+
+
+# ---------------------------------------------------------------- network search
+
+def subnets(ip):
+    """The /24s to search: the saved address's, if any, and this machine's own."""
+    prefixes = set() if ip is None else {ip.rsplit(".", 1)[0]}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            # Picks the interface that leads out, without sending anything.
+            s.connect(("1.1.1.1", 80))
+            prefixes.add(s.getsockname()[0].rsplit(".", 1)[0])
+        except OSError:
+            pass
+    return prefixes
+
+
+def sweep(check, prefixes):
+    """Runs check(ip) on every address in the given /24s and returns {ip: answer}
+    for each answer that isn't None or False.
+
+    ponytail: /24 only, which covers home routers; a wider mask needs a real netmask lookup.
+    """
+    candidates = [f"{p}.{n}" for p in sorted(prefixes) for n in range(1, 255)]
+    # 128 threads keeps a 32-bit Raspberry Pi well inside its address space.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=128) as pool:
+        answers = pool.map(check, candidates)
+        return {ip: a for ip, a in zip(candidates, answers) if a is not None and a is not False}
+
+
+def pick(found, what):
+    """Returns the one address found, or asks which one if there are several."""
+    if len(found) == 0:
+        die(f"No {what} found. Is it switched on and on the same network as this machine?")
+    ips = sorted(found)
+    if len(ips) == 1:
+        return ips[0]
+    for n, ip in enumerate(ips, 1):
+        print(f"  {n}  {ip}  {found[ip].get('name', '')}")
+
+    def number(answer):
+        return ips[int(answer) - 1] if answer.isdigit() and 1 <= int(answer) <= len(ips) else None
+
+    return ask(f"Which {what}? ", number)
 
 
 # ---------------------------------------------------------------- TV (jointSPACE)
@@ -127,12 +153,8 @@ class TV:
     which makes a normal poll a single request.
     """
 
-    def __init__(self, base, user=None, password=None, timeout=10):
-        u = urllib.parse.urlsplit(base)
-        self.https = u.scheme == "https"
-        self.host = u.hostname
-        self.port = u.port
-        self.prefix = u.path.rstrip("/")
+    def __init__(self, host, user=None, password=None, timeout=10):
+        self.host = host
         self.user = user
         self.password = password
         self.timeout = timeout
@@ -147,12 +169,11 @@ class TV:
 
     def _authorization(self, method, uri):
         ch = self.challenge
-        algo = ch.get("algorithm", "MD5").upper()
-        if algo not in ("MD5", "SHA-256"):
-            raise TVAuthError(f"Unsupported digest algorithm {algo}")
+        if ch.get("algorithm", "MD5").upper() != "MD5":
+            raise TVAuthError(f"Unsupported digest algorithm {ch['algorithm']}")
 
         def h(text):
-            return hashlib.new(algo.replace("-", "").lower(), text.encode()).hexdigest()
+            return hashlib.md5(text.encode()).hexdigest()
 
         ha1 = h(f"{self.user}:{ch['realm']}:{self.password}")
         ha2 = h(f"{method}:{uri}")
@@ -170,7 +191,7 @@ class TV:
         if ch.get("opaque") is not None:
             fields["opaque"] = ch["opaque"]
             quoted.append("opaque")
-        fields["algorithm"] = algo
+        fields["algorithm"] = "MD5"
         return "Digest " + ", ".join(
             f'{k}="{v}"' if k in quoted else f"{k}={v}" for k, v in fields.items()
         )
@@ -179,13 +200,10 @@ class TV:
         headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
         if self.challenge is not None and self.user is not None:
             headers["Authorization"] = self._authorization(method, uri)
-        # A kept-alive connection can have been dropped by the TV while idle,
-        # so the first failure on a reused connection gets one fresh attempt.
+        # The TV may drop an idle kept-alive connection, so a reused one gets one fresh retry.
         for fresh in (self.conn is None, True):
             if self.conn is None:
-                cls = http.client.HTTPSConnection if self.https else http.client.HTTPConnection
-                kwargs = {"context": SSL_CTX} if self.https else {}
-                self.conn = cls(self.host, self.port, timeout=self.timeout, **kwargs)
+                self.conn = http.client.HTTPSConnection(self.host, 1926, timeout=self.timeout, context=SSL_CTX)
             try:
                 self.conn.request(method, uri, body=data, headers=headers)
                 resp = self.conn.getresponse()
@@ -196,7 +214,7 @@ class TV:
                     raise
 
     def request(self, method, path, body=None):
-        uri = f"{self.prefix}/{path}"
+        uri = f"/6/{path}"
         data = json.dumps(body).encode() if body is not None else None
         status, challenge, raw = self._exchange(method, uri, data)
         if status == 401 and self.user is not None and challenge is not None:
@@ -217,38 +235,34 @@ class TV:
 
 
 def tv_client(cfg):
-    return TV("https://%s:1926/6" % cfg["tv_ip"], cfg.get("tv_user"), cfg.get("tv_pass"))
+    return TV(cfg["tv_ip"], cfg.get("tv_user"), cfg.get("tv_pass"))
 
 
-def cmd_probe(args):
-    for label, base in (
-        ("https :1926 /6", f"https://{args.ip}:1926/6"),
-        ("http  :1925 /6", f"http://{args.ip}:1925/6"),
-        ("http  :1925 /1", f"http://{args.ip}:1925/1"),
-    ):
-        tv = TV(base, timeout=5)
-        try:
-            res = tv.request("GET", "system")
-        except Exception as e:
-            print(f"[--] {label}: {e}")
-            continue
-        finally:
-            tv.close()
-        print(f"[OK] {label}")
-        print(json.dumps(res, indent=2))
-        return
-    die("TV did not answer on any jointSPACE port. Make sure it's on and on the same network.")
+def tv_info(ip):
+    """A Philips TV's /system answer, which needs no login, or None."""
+    tv = TV(ip, timeout=2)
+    try:
+        info = tv.request("GET", "system")
+    except (OSError, http.client.HTTPException, ValueError, TVAuthError):
+        return None
+    finally:
+        tv.close()
+    return info if isinstance(info, dict) else None
 
 
-def cmd_pair_tv(args):
-    cfg = load_config()
-    cfg["tv_ip"] = args.ip
+def find_new_tv(cfg):
+    print("Looking for Philips TVs on the network...")
+    return pick(sweep(tv_info, subnets(cfg.get("tv_ip"))), "TV")
+
+
+def pair_tv(cfg, ip):
+    cfg["tv_ip"] = ip
     cfg.pop("tv_user", None)
     cfg.pop("tv_pass", None)
-    device_id = "".join(random.choices(string.ascii_letters + string.digits, k=16))
+    device_id = os.urandom(8).hex()
     device = {
         "device_name": "ambihue",
-        "device_os": "macOS",
+        "device_os": os.uname().sysname,
         "app_name": "ambihue",
         "type": "native",
         "app_id": "app.ambihue",
@@ -276,7 +290,12 @@ def cmd_pair_tv(args):
     finally:
         tv.close()
     save_config(cfg)
-    print(f"Paired with TV. Credentials saved to {CONFIG_PATH}")
+    print(f"Paired with the TV at {ip}.")
+
+
+def cmd_pair_tv(args):
+    cfg = load_config()
+    pair_tv(cfg, args.ip if args.ip is not None else find_new_tv(cfg))
 
 
 def lit(layer):
@@ -313,7 +332,9 @@ class Ambilight:
     """
 
     def __init__(self, cfg, source="auto", follow=False):
+        self.cfg = cfg
         self.tv = tv_client(cfg)
+        self.search_at = 0
         self.auto = source == "auto"
         self.source = "processed" if self.auto else source
         self.backoff = 0
@@ -349,9 +370,9 @@ class Ambilight:
                 self.on = True
                 return
             except (OSError, http.client.HTTPException, ValueError, TVAuthError):
-                # Standby or a blip. read() is the one that notices a TV that
-                # is gone, so the last known answer stands.
+                # Standby or a blip: read() notices a TV that is gone, so the last answer stands.
                 tv.close()
+                tv.host = cfg["tv_ip"]  # read() may have found it at a new address
             time.sleep(1)
 
     def idle(self):
@@ -365,8 +386,7 @@ class Ambilight:
         read, or Ambilight switched off. It has slept already in both cases."""
         try:
             if self.on is None and time.monotonic() - self.started < TV_GONE_AFTER:
-                # Not known yet. Waiting beats flashing the lights on a TV
-                # whose Ambilight turns out to be off.
+                # Not known yet: waiting beats flashing the lights for a TV whose Ambilight is off.
                 time.sleep(0.05)
                 return None
             if self.on is False:
@@ -385,10 +405,17 @@ class Ambilight:
         except (OSError, http.client.HTTPException, ValueError) as e:
             self.tv.close()
             self.backoff = min(5, max(0.5, self.backoff * 2))
+            now = time.monotonic()
             if self.failing_since is None:
                 # Said once, not every retry: a TV in standby fails for hours.
-                self.failing_since = time.monotonic()
+                self.failing_since = now
                 print(f"TV read failed ({e}), retrying until it answers", file=sys.stderr)
+            elif now - self.failing_since > TV_GONE_AFTER and now >= self.search_at:
+                # The TV may come out of standby with a new address.
+                self.search_at = now + SEARCH_EVERY
+                if relocate(self.cfg, "tv_ip", "The TV", is_our_tv):
+                    self.tv.host = self.cfg["tv_ip"]
+                    return None
             time.sleep(self.backoff)
             return None
         self.backoff = 0
@@ -411,6 +438,18 @@ def side_average(layer, side):
     )
 
 
+def led_sides(layer):
+    return [s for s in SIDES if len(layer.get(s) or {}) > 0]
+
+
+def describe(layer):
+    parts = []
+    for s in led_sides(layer):
+        r, g, b = side_average(layer, s)
+        parts.append(f"{s}: ({r:3.0f},{g:3.0f},{b:3.0f}) x{len(layer[s])}")
+    return " | ".join(parts)
+
+
 def cmd_peek(args):
     cfg = load_config()
     require(cfg, "tv_ip", "tv_user")
@@ -421,16 +460,8 @@ def cmd_peek(args):
             layer = ambilight.read()
             if layer is None:
                 continue
-            parts = []
-            for s in SIDES:
-                if len(layer.get(s) or {}) == 0:
-                    continue
-                r, g, b = side_average(layer, s)
-                parts.append(f"{s}: ({r:3.0f},{g:3.0f},{b:3.0f}) x{len(layer[s])}")
-            print(" | ".join(parts), flush=True)
+            print(describe(layer), flush=True)
             time.sleep(args.interval)
-    except KeyboardInterrupt:
-        print()
     finally:
         ambilight.tv.close()
 
@@ -445,6 +476,16 @@ def hue_request(cfg, method, path, body=None):
         return json.loads(r.read())
 
 
+def bridge_info(ip):
+    """A Hue bridge's public config (name, mac, ...), or None."""
+    try:
+        with urllib.request.urlopen(f"http://{ip}/api/config", timeout=2) as r:
+            info = json.loads(r.read())
+    except (OSError, ValueError):
+        return None
+    return info if isinstance(info, dict) and "mac" in info else None
+
+
 def is_our_bridge(cfg, ip):
     """Only the bridge this script is paired with answers our key with its
     full config."""
@@ -457,7 +498,7 @@ def is_our_bridge(cfg, ip):
 
 def is_our_tv(cfg, ip):
     """Only the TV this script is paired with accepts our login."""
-    tv = TV(f"https://{ip}:1926/6", cfg["tv_user"], cfg["tv_pass"], timeout=2)
+    tv = TV(ip, cfg["tv_user"], cfg["tv_pass"], timeout=2)
     try:
         tv.request("GET", "ambilight/topology")
         return True
@@ -467,28 +508,48 @@ def is_our_tv(cfg, ip):
         tv.close()
 
 
-def relocate(cfg, key, name, is_ours):
-    """Routers hand out a new address now and then. If the device is not at
-    its saved address, every address on the same /24 is tried at once and the
+def relocate(cfg, key, name, is_ours, hostnames=()):
+    """Routers hand out new addresses now and then. If the device is not at its
+    saved address, its hostnames are tried, then every address nearby, and the
     one that turns out to be ours is saved. Returns False if none is."""
     if is_ours(cfg, cfg[key]):
         return True
-    print(f"{name} is not answering at {cfg[key]}, looking for it on the network...", file=sys.stderr)
-    prefix = cfg[key].rsplit(".", 1)[0]
-    candidates = [f"{prefix}.{n}" for n in range(1, 255)]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates)) as pool:
-        answers = pool.map(lambda ip: is_ours(cfg, ip), candidates)
-        hits = [ip for ip, ours in zip(candidates, answers) if ours]
-    if len(hits) == 0:
-        return False
-    cfg[key] = hits[0]
+    found = None
+    for hostname in hostnames:
+        try:
+            ip = socket.gethostbyname(hostname)
+        except OSError:
+            continue
+        if is_ours(cfg, ip):
+            found = ip
+            break
+    if found is None:
+        hits = sweep(lambda ip: is_ours(cfg, ip), subnets(cfg[key]))
+        if len(hits) == 0:
+            return False
+        found = next(iter(hits))
+    cfg[key] = found
     save_config(cfg)
-    print(f"{name} is now at {hits[0]}, saved.", file=sys.stderr)
+    print(f"{name} is now at {found}, saved.", file=sys.stderr)
+    return True
+
+
+def search_bridge(cfg):
+    # The bridge answers to <mac>.local over mDNS (avahi, on by default on Raspberry Pi OS).
+    hostnames = [] if cfg.get("hue_mac") is None else [cfg["hue_mac"].replace(":", "") + ".local"]
+    if not relocate(cfg, "hue_ip", "The Hue bridge", is_our_bridge, hostnames):
+        return False
+    if cfg.get("hue_mac") is None:
+        # Paired before the MAC was saved.
+        info = bridge_info(cfg["hue_ip"])
+        if info is not None:
+            cfg["hue_mac"] = info["mac"]
+            save_config(cfg)
     return True
 
 
 def find_bridge(cfg):
-    if not relocate(cfg, "hue_ip", "The Hue bridge", is_our_bridge):
+    if not search_bridge(cfg):
         die("Could not find the Hue bridge. Is it powered and on this network?")
 
 
@@ -497,23 +558,22 @@ def find_tv(cfg):
         print("The TV was not found. It may be in standby, waiting for it.", file=sys.stderr)
 
 
-def discover_bridge():
-    with urllib.request.urlopen("https://discovery.meethue.com", timeout=5) as r:
-        bridges = json.loads(r.read())
-    if len(bridges) == 0:
-        die("No Hue bridge found. Pass its IP: pair-hue <bridge-ip>")
-    return bridges[0]["internalipaddress"]
+def find_new_bridge(cfg):
+    print("Looking for Hue bridges on the network...")
+    return pick(sweep(bridge_info, subnets(cfg.get("hue_ip"))), "Hue bridge")
 
 
-def cmd_pair_hue(args):
-    cfg = load_config()
-    cfg["hue_ip"] = args.ip if args.ip is not None else discover_bridge()
-    print(f"Using bridge at {cfg['hue_ip']}")
-    print(f"Press the link button on the bridge now (waiting up to {args.wait:g}s)...", flush=True)
-    deadline = time.monotonic() + args.wait
+def pair_hue(cfg, ip):
+    info = bridge_info(ip)
+    if info is None:
+        die(f"No Hue bridge answers at {ip}.")
+    cfg["hue_ip"] = ip
+    cfg["hue_mac"] = info["mac"]
+    print(f"Press the round link button on the Hue bridge at {ip} now (waiting up to 60s)...", flush=True)
+    deadline = time.monotonic() + 60
     while True:
         try:
-            entry = hue_request(cfg, "POST", "", {"devicetype": "ambihue#mac"})[0]
+            entry = hue_request(cfg, "POST", "", {"devicetype": f"ambihue#{socket.gethostname()[:19]}"})[0]
         except OSError as e:
             # A network blip while waiting is not a reason to start over.
             entry = {"error": {"type": 101, "description": str(e)}}
@@ -528,19 +588,27 @@ def cmd_pair_hue(args):
         time.sleep(1)
     cfg["hue_user"] = entry["success"]["username"]
     save_config(cfg)
-    print("Paired with Hue bridge.")
+    print("Paired with the Hue bridge.")
+
+
+def cmd_pair_hue(args):
+    cfg = load_config()
+    pair_hue(cfg, args.ip if args.ip is not None else find_new_bridge(cfg))
+
+
+def print_lights(lights):
+    for lid, light in sorted(lights.items(), key=lambda kv: int(kv[0])):
+        state = light["state"]
+        colour = "colour" if state.get("xy") is not None else "no colour"
+        power = "unreachable" if not state.get("reachable", True) else "on" if state["on"] else "off"
+        print(f"{lid:>3}  {light['name']:<30} {colour:<10} {power}")
 
 
 def cmd_lights(args):
     cfg = load_config()
     require(cfg, "hue_ip", "hue_user")
     find_bridge(cfg)
-    lights = hue_request(cfg, "GET", f"/{cfg['hue_user']}/lights")
-    for lid, light in sorted(lights.items(), key=lambda kv: int(kv[0])):
-        state = light["state"]
-        colour = "colour" if state.get("xy") is not None else "no colour"
-        power = "unreachable" if not state.get("reachable", True) else "on" if state["on"] else "off"
-        print(f"{lid:>3}  {light['name']:<30} {colour:<10} {power}")
+    print_lights(hue_request(cfg, "GET", f"/{cfg['hue_user']}/lights"))
 
 
 def vivid(rgb, gain):
@@ -589,17 +657,20 @@ def snapshot(lights, ids):
 def hue_put(cfg, path, body, seen_errors=None):
     """Sets a light's or group's state. The bridge answers 200 even when it
     refuses, so its per-field errors are printed (once each when seen_errors
-    is given)."""
+    is given). Returns False when the bridge did not answer at all."""
+    reached = True
     try:
         res = hue_request(cfg, "PUT", f"/{cfg['hue_user']}{path}", body)
         errors = [e["error"].get("description", str(e)) for e in res if e.get("error") is not None]
     except (OSError, ValueError) as e:
         errors = [str(e)]
+        reached = False
     for msg in errors:
         if seen_errors is None or (path, msg) not in seen_errors:
             print(f"Hue update failed for {path}: {msg}", file=sys.stderr)
         if seen_errors is not None:
             seen_errors.add((path, msg))
+    return reached
 
 
 def restore_lights(cfg, saved):
@@ -608,8 +679,7 @@ def restore_lights(cfg, saved):
         if state["on"]:
             hue_put(cfg, path, {**state, "transitiontime": 4})
         else:
-            # An off light refuses colour changes, so put its colour back
-            # while it is still on and only then switch it off.
+            # An off light refuses colour changes, so restore the colour first, then switch it off.
             hue_put(cfg, path, {**state, "on": True, "transitiontime": 0})
             hue_put(cfg, path, {"on": False})
 
@@ -670,8 +740,7 @@ def distance(a, b):
 def cmd_run(args):
     cfg = load_config()
     require(cfg, "tv_ip", "tv_user", "hue_ip", "hue_user")
-    # Two syncs would fight over the lights, and the second one's cleanup
-    # would delete the first one's Hue group. The lock dies with the process.
+    # Two syncs would fight over the lights and delete each other's groups. The lock dies with the process.
     lock = open(CONFIG_PATH)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -679,13 +748,16 @@ def cmd_run(args):
         die("Another ambihue run is already driving the lights. Stop that one first.")
     if not 0 <= args.min_brightness <= args.brightness <= 1:
         die("Need 0 <= --min-brightness <= --brightness <= 1")
+    if args.fps <= 0:
+        die("--fps must be above 0")
     find_bridge(cfg)
     find_tv(cfg)
     lights = hue_request(cfg, "GET", f"/{cfg['hue_user']}/lights")
     mapping = []
-    for item in args.mapping:
+    for item in args.mapping if len(args.mapping) > 0 else cfg.get("mapping", []):
         lid, _, side = item.partition(":")
-        side = side or "all"
+        if side == "":
+            side = "all"
         if side not in SIDES and side != "all":
             die(f"Unknown side '{side}' in '{item}'")
         if lights.get(lid) is None:
@@ -694,12 +766,24 @@ def cmd_run(args):
             print(f"Light {lid} ({lights[lid]['name']}) is unreachable, is it powered?", file=sys.stderr)
         mapping.append((lid, side))
     if len(mapping) == 0:
-        die("Give at least one light, e.g. run 3:left 5:right")
+        die("No lights to sync. Run setup first, or name them: run 3:left 5:right")
+    if args.save:
+        cfg["mapping"] = [f"{lid}:{side}" for lid, side in mapping]
+        cfg["run"] = {k: getattr(args, k) for k in RUN_OPTIONS}
+        save_config(cfg)
+        print("Saved these lights and options. Next time, plain `run` uses them.")
+    search_at = 0
+
+    def lost_bridge():
+        nonlocal search_at
+        if time.monotonic() >= search_at:
+            search_at = time.monotonic() + SEARCH_EVERY
+            search_bridge(cfg)
 
     # kill and a closed terminal restore the lights the same way Ctrl+C does.
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
-    ambilight = Ambilight(cfg, args.source, follow=args.follow)
+    ambilight = Ambilight(cfg, args.source, follow=True)
     ids = [lid for lid, _ in mapping]
     saved = {}
     synced = False  # True while the lights are ours and `saved` is what to put back
@@ -708,7 +792,7 @@ def cmd_run(args):
     seen_errors = set()
     try:
         targets = hue_targets(cfg, lights, mapping, args.group, created)
-        drift_fade = args.transition if args.transition is not None else max(1, round(args.drift * 10))
+        drift_fade = max(1, round(args.drift * 10))
         cuts = args.cut > 0 and args.smooth > CUT_SMOOTH
         print(
             f"Syncing {len(mapping)} light(s), polling the TV {args.fps:g}x/s. "
@@ -731,9 +815,14 @@ def cmd_run(args):
                 waiting = False
                 print("Ambilight is back, syncing.")
             if not synced:
-                # Taken fresh each time: the lights may have been changed by
-                # hand while Ambilight was off.
-                saved = snapshot(hue_request(cfg, "GET", f"/{cfg['hue_user']}/lights"), ids)
+                # Taken fresh each time: the lights may have been changed by hand while Ambilight was off.
+                try:
+                    saved = snapshot(hue_request(cfg, "GET", f"/{cfg['hue_user']}/lights"), ids)
+                except (OSError, ValueError) as e:
+                    print(f"Could not read the lights from the bridge ({e}), retrying.", file=sys.stderr)
+                    lost_bridge()
+                    time.sleep(1)
+                    continue
                 targets = [{k: t[k] for k in ("side", "path", "cost", "colour")} for t in targets]
                 synced = True
             for t in targets:
@@ -746,14 +835,11 @@ def cmd_run(args):
                     t["now"] = blend(t["now"], rgb, start - t["at"], CUT_SMOOTH)
                     t["calm"] = blend(t["calm"], rgb, start - t["at"], args.smooth)
                     if cuts and distance(t["now"], t["calm"]) >= args.cut:
-                        # Scene cut: drop both averages onto the newest frame
-                        # (the fast one is still only part of the way there)
-                        # and send it as soon as the bridge allows.
+                        # Scene cut: jump both averages to the newest frame and send it next.
                         t["now"] = t["calm"] = rgb
                         t["cut"] = True
                 t["at"] = start
-            # Whoever has waited longest goes first, so one busy light cannot
-            # use up the whole bridge budget.
+            # Longest wait goes first, so one busy light cannot use up the bridge budget.
             for t in sorted(targets, key=lambda t: t.get("sent_at", 0)):
                 if start < bridge_free:
                     break
@@ -769,10 +855,10 @@ def cmd_run(args):
                 if t["colour"]:
                     body["xy"] = list(state[0])
                 if sent is None:
-                    # "on" only goes out once: resending it slows the bridge,
-                    # and a light switched off by hand mid-sync stays off.
+                    # Only once: resending "on" slows the bridge and overrides a hand switch-off.
                     body["on"] = True
-                hue_put(cfg, t["path"], body, seen_errors)
+                if not hue_put(cfg, t["path"], body, seen_errors):
+                    lost_bridge()
                 t["sent"] = t["calm"]
                 t["state"] = state
                 t["sent_at"] = start
@@ -795,14 +881,66 @@ def cmd_run(args):
         ambilight.tv.close()
 
 
+def cmd_setup(args):
+    cfg = load_config()
+
+    print("Step 1 of 3: the TV")
+    if cfg.get("tv_user") is not None and relocate(cfg, "tv_ip", "The TV", is_our_tv):
+        print(f"Already paired with the TV at {cfg['tv_ip']}.")
+    else:
+        pair_tv(cfg, find_new_tv(cfg))
+    ambilight = Ambilight(cfg)
+    layer = None
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and (layer is None or not lit(layer)):
+        answer = ambilight.read()
+        if answer is not None:
+            layer = answer
+            time.sleep(0.2)
+    ambilight.tv.close()
+    if layer is None:
+        die("The TV is paired but sends no Ambilight colours. Is Ambilight available on this TV?")
+    print(f"Ambilight colours: {describe(layer)}")
+    if not lit(layer):
+        print("Every side is black right now. That's fine, the lights follow once the picture has colour.")
+
+    print("\nStep 2 of 3: the Hue bridge")
+    if cfg.get("hue_user") is not None and search_bridge(cfg):
+        print(f"Already paired with the Hue bridge at {cfg['hue_ip']}.")
+    else:
+        pair_hue(cfg, find_new_bridge(cfg))
+
+    print("\nStep 3 of 3: the lights")
+    lights = hue_request(cfg, "GET", f"/{cfg['hue_user']}/lights")
+    print_lights(lights)
+
+    def light_ids(answer):
+        ids = answer.split()
+        return ids if len(ids) > 0 and all(lights.get(lid) is not None for lid in ids) else None
+
+    ids = ask("Which lights should follow the TV? Their numbers, separated by spaces: ", light_ids)
+    sides = led_sides(layer) + ["all"]
+
+    def side(answer):
+        return next((s for s in sides if answer != "" and s.startswith(answer.lower())), None)
+
+    mapping = []
+    for lid in ids:
+        hue_put(cfg, f"/lights/{lid}/state", {"alert": "select"})
+        prompt = f"{lights[lid]['name']} blinks if it is on. Which side of the TV is it on ({'/'.join(sides)})? "
+        mapping.append(f"{lid}:{ask(prompt, side)}")
+    cfg["mapping"] = mapping
+    save_config(cfg)
+    print(f"\nDone. Start syncing with:\n  python3 {sys.argv[0]} run")
+
+
 def main():
-    p = argparse.ArgumentParser(description="Philips Ambilight -> Hue proof of concept")
+    cfg = load_config()
+    p = argparse.ArgumentParser(description="Philips Ambilight -> Hue")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sp = sub.add_parser("probe", help="check whether the TV exposes the API")
-    sp.add_argument("ip")
-    sp.set_defaults(fn=cmd_probe)
+    sub.add_parser("setup", help="find and pair the TV and bridge, then choose lights").set_defaults(fn=cmd_setup)
     sp = sub.add_parser("pair-tv", help="pair with the TV (PIN shown on screen)")
-    sp.add_argument("ip")
+    sp.add_argument("ip", nargs="?", help="found on the network if left out")
     sp.set_defaults(fn=cmd_pair_tv)
     source = {"choices": ("auto", "processed", "measured"), "default": "auto", "help": "which TV endpoint to read"}
     sp = sub.add_parser("peek", help="print live Ambilight colours")
@@ -810,12 +948,12 @@ def main():
     sp.add_argument("--interval", type=float, default=0.5, help="seconds between polls")
     sp.set_defaults(fn=cmd_peek)
     sp = sub.add_parser("pair-hue", help="pair with the Hue bridge")
-    sp.add_argument("ip", nargs="?")
-    sp.add_argument("--wait", type=float, default=60, help="seconds to wait for the link button")
+    sp.add_argument("ip", nargs="?", help="found on the network if left out")
     sp.set_defaults(fn=cmd_pair_hue)
     sub.add_parser("lights", help="list Hue lights").set_defaults(fn=cmd_lights)
-    sp = sub.add_parser("run", help="sync lights, e.g. run 3:left 5:right 7:top")
-    sp.add_argument("mapping", nargs="*")
+    sp = sub.add_parser("run", help="sync the lights chosen in setup, or e.g. run 3:left 5:right")
+    sp.add_argument("mapping", nargs="*", help="light:side pairs, default: the ones saved by setup")
+    sp.add_argument("--save", action="store_true", help="keep these lights and options for the next run")
     sp.add_argument("--fps", type=float, default=20, help="TV polls per second")
     sp.add_argument("--brightness", type=float, default=1.0, help="lamp brightness for a white picture, 0-1")
     sp.add_argument("--min-brightness", type=float, default=0.0, help="lamp brightness for a black picture, 0-1")
@@ -824,15 +962,17 @@ def main():
     sp.add_argument("--cut", type=float, default=30, help="a change this big (0-255) goes out at once, 0 = never")
     sp.add_argument("--drift", type=float, default=3, help="seconds between updates for smaller changes")
     sp.add_argument("--deadzone", type=float, default=4, help="skip colour changes smaller than this (0-255)")
-    sp.add_argument("--transition", type=int, help="fade for drift updates in 100ms steps (default: --drift)")
-    sp.add_argument("--follow", action=argparse.BooleanOptionalAction, default=True,
-                    help="restore the lights while the TV's Ambilight is off, resume when it is back")
     sp.add_argument("--group", action=argparse.BooleanOptionalAction, default=True,
                     help="drive lights that share a side as one Hue group")
     sp.add_argument("--source", **source)
-    sp.set_defaults(fn=cmd_run)
+    # Options kept with --save become the defaults; flags still override them.
+    sp.set_defaults(fn=cmd_run, **cfg.get("run", {}))
     args = p.parse_args()
-    args.fn(args)
+    try:
+        args.fn(args)
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)
 
 
 if __name__ == "__main__":
